@@ -2,6 +2,8 @@ services:
   bl-ocr:
     build:
       context: .
+    image: dexel/pdf-ocr-rename:latest
+    restart: always
     # Needed for matching user permission with host machine
     # You can use "id" command on linux terminal
     # "userID:groupeID"
@@ -25,6 +27,8 @@ services:
   coc-ocr:
     build:
       context: .
+    image: dexel/pdf-ocr-rename:latest
+    restart: always
     # Needed for matching user permission with host machine
     # You can use "id" command on linux terminal
     # "userID:groupeID"

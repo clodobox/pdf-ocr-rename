@@ -1,32 +1,35 @@
-FROM ubuntu:latest
+FROM ubuntu:24.04
 
-ENV DEBIAN_FRONTEND=noninteractive
-ENV VIRTUAL_ENV=/opt/venv
-ENV PATH="$VIRTUAL_ENV/bin:$PATH"
-
-RUN apt-get clean autoclean && \
-    apt-get autoremove --yes && \
-    apt-get update && apt-get upgrade -y && \
-    apt-get install -y \
-    ghostscript \
-    ocrmypdf \
-    python3 \
-    python3-venv \
-    python3-dev \
-    python3-pdfminer \
-    tesseract-ocr-fra \
-    tesseract-ocr-deu \
-    pngquant \
-    jbig2 && \
-    apt-get autoclean -y && \
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        python3 \
+        python3-pikepdf \
+        python3-pdfminer \
+        python3-yaml \
+        python3-watchdog \
+        ocrmypdf \
+        ghostscript \
+        tesseract-ocr \
+        tesseract-ocr-fra \
+        tesseract-ocr-deu \
+        tesseract-ocr-eng \
+        tesseract-ocr-osd \
+        pngquant \
+        jbig2 && \
+    apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m venv $VIRTUAL_ENV
-
-RUN pip install --upgrade pip && \
-    pip install pikepdf ocrmypdf pyyaml deskew watchdog
-
 WORKDIR /app
-COPY . /app
 
-ENTRYPOINT ["python", "src/app.py"]
+COPY src/ /app/src/
+COPY config.yml /app/config.yml
+
+RUN mkdir -p /app/input /app/processed /app/log /app/error && \
+    chown 1032:100 /app/input /app/processed /app/log /app/error
+
+ENV PYTHONUNBUFFERED=1
+
+USER 1032:100
+
+ENTRYPOINT ["python3", "src/app.py"]
