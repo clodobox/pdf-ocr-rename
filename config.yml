@@ -2,7 +2,7 @@ ocr:
   input_directory: 'input'
   output_directory: 'processed'
   backup_directory: ''
-  error_directory: 'error'  # Where files that fail OCR or renaming are moved
+  error_directory: 'processed/error'  # Where files that fail OCR or renaming are moved (on the NAS, so nothing is lost when the container is recreated)
   on_success_delete: true
   force_ocr: true
   language: 'fra+eng+deu'
@@ -23,16 +23,21 @@ ocr:
   jbig2_lossy:  # Lossy JBIG2 compression, useful for reducing PDF size
   tesseract_oem:  # Tesseract engine mode (0-3), 3 is the default mode and the most accurate
   ocr_json_settings: {}
-  poll_new_file_seconds: 5
+  poll_new_file_seconds: 5  # Seconds between two checks of a file being copied
   use_polling: true
-  retries_loading_file: 5
+  file_ready_timeout_seconds: 300  # Max wait for a new file to be fully copied (size stable + readable); moved to error after that
   loglevel: 'INFO'
   patterns:
     - '*.pdf'
     - '*.PDF'
 
 rename:
-  pattern: '(?:P0|PO|SPO|RNWS|SGR|SSR) ?\d?-?\d{1,2}-\d{1,4}'  # Regex used to find identifiers in the OCR'd text (case-insensitive)
+  # Regex used to find identifiers in the OCR'd text (case-insensitive).
+  # - no word boundary on purpose: PDF text extraction often glues table columns ('Commande' + 'SPO-23-..')
+  # - '5P0'/'SP0' are listed so they are found as a whole instead of as 'P0-..' (leftmost match wins)
+  # - [ ]{0,2}-?\s? : tolerates OCR spacing such as 'PO  24-..', 'PO- 24-..' or a dash at line end
+  # Misread prefixes (P0, SP0, 5P0, 56R) are then fixed by autocorrect.rules.
+  pattern: '(?:5P0|SP0|SPO|P0|PO|RNWS|56R|SGR|SSR)[ ]{0,2}-?\s?\d{1,2}\s?-\s?\d{1,4}'
   separator: '_'  # Separator used to join multiple identifiers found in the same file
   max_filename_length: 150  # Maximum length (in characters) of the generated filename, including the extension
   duplicate_strategy: 'increment'  # What to do when the generated filename already exists: increment, overwrite, timestamp
@@ -45,16 +50,15 @@ autocorrect:
   # Whole-string replacements applied before parsing (e.g. to fix a misread prefix).
   # The first matching pattern wins; the rest are skipped.
   rules:
-    - pattern: '^P0-'
-      replacement: 'PO'
-    - pattern: '^PQ-'
-      replacement: 'PO'
-    - pattern: '^RNW-'
-      replacement: 'RNWS'
-    - pattern: '^5P0-'
-      replacement: 'SPO'
-    - pattern: '^56R-'
-      replacement: 'SGR'
+    # Only prefixes that rename.pattern can actually find are useful here.
+    - pattern: '^P0-?'
+      replacement: 'PO-'
+    - pattern: '^SP0-?'
+      replacement: 'SPO-'
+    - pattern: '^5P0-?'
+      replacement: 'SPO-'
+    - pattern: '^56R-?'
+      replacement: 'SGR-'
 
   # Character confusions applied to every group, unless that group defines its own
   # character_mapping below (typical OCR misreads: letter that looks like a digit).

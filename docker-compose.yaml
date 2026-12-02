@@ -4,6 +4,8 @@ services:
       context: .
     image: dexel/pdf-ocr-rename:latest
     restart: always
+    environment:
+      - TZ=Europe/Zurich
     # Needed for matching user permission with host machine
     # You can use "id" command on linux terminal
     # "userID:groupeID"
@@ -29,6 +31,8 @@ services:
       context: .
     image: dexel/pdf-ocr-rename:latest
     restart: always
+    environment:
+      - TZ=Europe/Zurich
     # Needed for matching user permission with host machine
     # You can use "id" command on linux terminal
     # "userID:groupeID"

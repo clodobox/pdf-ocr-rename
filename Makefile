@@ -2,7 +2,7 @@ PODMAN_COMPOSE_CMD := $(shell command -v podman-compose 2> /dev/null)
 CONTAINER_CMD := podman-compose
 
 ifndef PODMAN_COMPOSE_CMD
-	CONTAINER_CMD := docker-compose
+	CONTAINER_CMD := docker compose
 endif
 
 .PHONY:help

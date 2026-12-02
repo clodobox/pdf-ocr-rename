@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import fnmatch
 import logging
 import os
+import queue
 import shutil
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +30,9 @@ OCR_CONFIG = {**config['ocr']}
 RENAME_CONFIG = config['rename']
 AUTOCORRECT_CONFIG = config['autocorrect']
 
+logger = logging.getLogger()
+
+
 def delete_old_logs(log_dir, retention_days):
     now = datetime.now()
     for file in log_dir.glob('*'):
@@ -34,6 +40,7 @@ def delete_old_logs(log_dir, retention_days):
             modified_time = datetime.fromtimestamp(file.stat().st_mtime)
             if (now - modified_time).days > retention_days:
                 file.unlink()
+
 
 def setup_logging(config):
     log_dir = Path(config['logging']['directory'])
@@ -51,44 +58,70 @@ def setup_logging(config):
 
     handler.setFormatter(logging.Formatter(log_format))
 
-    logger = logging.getLogger()
     logger.setLevel(log_level)
     logger.addHandler(handler)
 
     # Supprimez les anciens fichiers log
     delete_old_logs(log_dir, config['logging']['retention_days'])
 
+
 setup_logging(config)
 
 # pylint: disable=logging-format-interpolation
+
 
 def move_to_error_folder(file_path, error_dir):
     file_path = Path(file_path)
     if not file_path.exists():
         return False
     Path(error_dir).mkdir(parents=True, exist_ok=True)
-    shutil.move(str(file_path), str(Path(error_dir) / file_path.name))
+    target = Path(error_dir) / file_path.name
+    if target.exists():
+        target = target.with_name(f'{target.stem}_{datetime.now():%Y%m%d%H%M%S}{target.suffix}')
+    shutil.move(str(file_path), str(target))
+    logger.warning(f'[watcher] Moved file to error folder: {target}')
     return True
 
+
 def wait_for_file_ready(file_path):
-    retries = OCR_CONFIG.get('retries_loading_file', 5)  # Get the number of retries from the config, default to 5
-    poll_seconds = OCR_CONFIG.get('poll_new_file_seconds', 5)  # Get the number of seconds to wait between retries, default to 5
+    """Wait until the file is fully written.
 
-    for i in range(retries):
+    A file still being copied (scanner -> NAS -> NFS) can often already be
+    opened: qpdf repairs truncated PDFs. So we also require the size to stay
+    the same between two checks before considering the file complete.
+    """
+    poll_seconds = OCR_CONFIG.get('poll_new_file_seconds', 5)
+    timeout = OCR_CONFIG.get('file_ready_timeout_seconds', 300)
+    deadline = time.monotonic() + timeout
+    last_size = -1
+
+    while time.monotonic() < deadline:
         try:
-            pdf = pikepdf.open(file_path)
-            pdf.close()
-            return True
-        except (FileNotFoundError, pikepdf._core.PdfError) as e:
-            if i == retries - 1:
-                logging.info(f'[watcher] Gave up waiting for {file_path} to become ready')
-                return False
-            else:
-                logging.info(f'[watcher] File {file_path} is not ready yet')
-                time.sleep(poll_seconds)
+            size = file_path.stat().st_size
+        except FileNotFoundError:
+            logger.info(f'[watcher] File {file_path} disappeared, skipping')
+            return False
 
-def execute_ocrmypdf(file_path):
-    logger = logging.getLogger()
+        if size > 0 and size == last_size:
+            try:
+                with pikepdf.open(file_path):
+                    return True
+            except pikepdf.PasswordError:
+                # Complete but password-protected: let OCRmyPDF report it
+                # (EncryptedPdfError) so the file ends up in the error folder.
+                return True
+            except pikepdf.PdfError:
+                pass
+
+        logger.info(f'[watcher] File {file_path} is not ready yet')
+        last_size = size
+        time.sleep(poll_seconds)
+
+    logger.error(f'[watcher] Gave up waiting for {file_path} to become ready after {timeout}s')
+    return False
+
+
+def build_ocr_args():
     ocr_args = {
         'language': OCR_CONFIG.get('language'),
         'image_dpi': OCR_CONFIG.get('image_dpi'),
@@ -112,17 +145,19 @@ def execute_ocrmypdf(file_path):
         'tesseract_oem': OCR_CONFIG.get('tesseract_oem'),
         'force_ocr': OCR_CONFIG.get('force_ocr'),
     }
-    
     ocr_args = {k: v for k, v in ocr_args.items() if v is not None}
     ocr_args.update(OCR_CONFIG['ocr_json_settings'])
-    
+    return ocr_args
+
+
+def execute_ocrmypdf(file_path):
     file_path = Path(file_path)
     output_path = Path(OCR_CONFIG['output_directory']) / file_path.name
 
     logger.info("[watcher] " + "-" * 20)
     logger.info(f'[watcher] New file: {file_path}. Waiting until fully loaded...')
     if not wait_for_file_ready(file_path):
-        logger.info(f"[watcher] Gave up waiting for {file_path} to become ready")
+        move_to_error_folder(file_path, OCR_CONFIG['error_directory'])
         return
     logger.info(f'[watcher] Attempting to OCRmyPDF to: {output_path}')
 
@@ -135,35 +170,40 @@ def execute_ocrmypdf(file_path):
         exit_code = ocrmypdf.ocr(
             input_file=str(file_path),
             output_file=str(output_path),
-            **ocr_args,
+            **build_ocr_args(),
         )
-    except (ValueError, ocrmypdf.ExitCodeException) as e:
-        logger.error(f"[watcher] OCRmyPDF failed with error: {str(e)}")
-        if move_to_error_folder(file_path, OCR_CONFIG['error_directory']):
-            logger.info(f'[watcher] Moved file with error to error folder: {file_path}')
+    except Exception as e:  # pylint: disable=broad-except
+        # Any failure (encrypted/signed/corrupt PDF, Tesseract crash, NFS error…)
+        # must not stop the watcher: keep the original aside and carry on.
+        logger.error(f'[watcher] OCRmyPDF failed on {file_path}: {type(e).__name__}: {e}')
+        move_to_error_folder(file_path, OCR_CONFIG['error_directory'])
         return
 
-    if exit_code == 0:
-        if OCR_CONFIG['on_success_delete']:
-            logger.info(f'[watcher] OCR is done. Deleting: {file_path}')
-            file_path.unlink()
-        else:
-            logger.info('[watcher] OCR is done')
-        
-        process_pdf(output_path)
+    if exit_code != 0:
+        logger.error(f'[watcher] OCRmyPDF finished with exit code {exit_code} on {file_path}')
+        move_to_error_folder(file_path, OCR_CONFIG['error_directory'])
+        return
+
+    if OCR_CONFIG['on_success_delete']:
+        logger.info(f'[watcher] OCR is done. Deleting: {file_path}')
+        file_path.unlink()
     else:
-        logger.info('[watcher] OCR is done with errors')
+        logger.info('[watcher] OCR is done')
+
+    process_pdf(output_path)
+
 
 def process_pdf(path):
     path_str = str(path)
-    if not path_str.endswith('.pdf'):
+    if not path_str.lower().endswith('.pdf'):
         return
 
-    print(f'[renamer] Processing file: {path_str}')
+    logger.info(f'[renamer] Processing file: {path_str}')
     try:
         text = extract_text(path_str)
         final_name = build_filename(text, RENAME_CONFIG, AUTOCORRECT_CONFIG)
         if final_name is None:
+            logger.info(f'[renamer] No identifier found, keeping name: {os.path.basename(path_str)}')
             return
 
         output_dir = os.path.dirname(path_str)
@@ -171,21 +211,89 @@ def process_pdf(path):
         # 'overwrite' duplicate_strategy takes effect.
         final_name = resolve_duplicate(output_dir, final_name, RENAME_CONFIG.get('duplicate_strategy'))
         os.rename(path_str, os.path.join(output_dir, final_name))
-        print(f'[renamer] Processed file: {final_name}')
-    except Exception as e:
-        print(f'[renamer] Error processing file: {path_str}. Error: {e}')
-        if move_to_error_folder(path_str, OCR_CONFIG['error_directory']):
-            print(f'[renamer] Moved file with error to error folder: {path_str}')
+        logger.info(f'[renamer] Processed file: {final_name}')
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error(f'[renamer] Error processing file: {path_str}. Error: {type(e).__name__}: {e}')
+        move_to_error_folder(path_str, OCR_CONFIG['error_directory'])
+
+
+class FileQueue:
+    """Single worker processing files one at a time, without duplicates.
+
+    Both the watchdog events and the startup scan feed this queue, so a file
+    seen twice (event + scan) is only processed once.
+    """
+
+    def __init__(self):
+        self._queue = queue.Queue()
+        self._pending = set()
+        self._lock = threading.Lock()
+        self.thread = threading.Thread(target=self._run, name='ocr-worker', daemon=True)
+
+    def put(self, path):
+        path = str(path)
+        with self._lock:
+            if path in self._pending:
+                return
+            self._pending.add(path)
+        self._queue.put(path)
+
+    def _run(self):
+        while True:
+            path = self._queue.get()
+            try:
+                if os.path.exists(path):
+                    execute_ocrmypdf(path)
+            except Exception:  # pylint: disable=broad-except
+                logger.exception(f'[watcher] Unexpected error while processing {path}')
+                try:
+                    move_to_error_folder(path, OCR_CONFIG['error_directory'])
+                except Exception:  # pylint: disable=broad-except
+                    logger.exception(f'[watcher] Could not move {path} to the error folder')
+            finally:
+                with self._lock:
+                    self._pending.discard(path)
+
 
 class HandleObserverEvent(PatternMatchingEventHandler):
-    def on_any_event(self, event):
-        if event.event_type in ['created']:
-            execute_ocrmypdf(event.src_path)
+    def __init__(self, file_queue, **kwargs):
+        super().__init__(**kwargs)
+        self.file_queue = file_queue
+
+    def on_created(self, event):
+        self.file_queue.put(event.src_path)
+
+    def on_moved(self, event):
+        # A file renamed into place (e.g. "scan.tmp" -> "scan.pdf").
+        if matches_patterns(event.dest_path):
+            self.file_queue.put(event.dest_path)
+
+
+def matches_patterns(path):
+    name = os.path.basename(path)
+    return any(fnmatch.fnmatchcase(name, p) for p in OCR_CONFIG['patterns'])
+
+
+def enqueue_existing_files(file_queue):
+    """Pick up files dropped while the watcher was stopped (reboot, NFS outage…)."""
+    input_dir = Path(OCR_CONFIG['input_directory'])
+    existing = sorted(p for p in input_dir.iterdir() if p.is_file() and matches_patterns(p))
+    if not existing:
+        return
+    if not OCR_CONFIG['on_success_delete']:
+        logger.warning(f'[watcher] {len(existing)} file(s) already in input; not processed at startup '
+                       f'because on_success_delete is false (they would be processed again on every start)')
+        return
+    logger.info(f'[watcher] {len(existing)} file(s) already in input, adding them to the queue')
+    for path in existing:
+        file_queue.put(path)
+
 
 def ensure_directory_exists(directory):
     if directory and not os.path.exists(directory):
         os.makedirs(directory)
-        logging.info(f'[watcher] Created directory: {directory}')
+        logger.info(f'[watcher] Created directory: {directory}')
+
 
 def main():
     ocrmypdf.configure_logging(
@@ -196,38 +304,51 @@ def main():
         ),
         manage_root_logger=True,
     )
-    logging.getLogger().setLevel(OCR_CONFIG['loglevel'])
-    logging.info(
+    logger.setLevel(OCR_CONFIG['loglevel'])
+    logger.info(
         f"[watcher] Starting OCRmyPDF watcher with config:\n"
         f"Input Directory: {OCR_CONFIG['input_directory']}\n"
         f"Output Directory: {OCR_CONFIG['output_directory']}\n"
+        f"Error Directory: {OCR_CONFIG['error_directory']}\n"
     )
-    logging.debug(
+    logger.debug(
         f"[watcher] OCR_CONFIG: {OCR_CONFIG}\n"
         f"AUTOCORRECT_CONFIG: {AUTOCORRECT_CONFIG}\n"
     )
     if 'input_file' in OCR_CONFIG['ocr_json_settings'] or 'output_file' in OCR_CONFIG['ocr_json_settings']:
-        logging.error('[watcher] OCR_JSON_SETTINGS should not specify input file or output file')
+        logger.error('[watcher] OCR_JSON_SETTINGS should not specify input file or output file')
         sys.exit(1)
-    
+
     ensure_directory_exists(OCR_CONFIG['input_directory'])
     ensure_directory_exists(OCR_CONFIG['output_directory'])
     ensure_directory_exists(OCR_CONFIG['backup_directory'])
+    ensure_directory_exists(OCR_CONFIG['error_directory'])
 
-    handler = HandleObserverEvent(patterns=OCR_CONFIG['patterns'])
-    if OCR_CONFIG['use_polling']:
-        observer = PollingObserver()
-    else:
-        observer = Observer()
+    file_queue = FileQueue()
+    file_queue.thread.start()
+
+    handler = HandleObserverEvent(file_queue, patterns=OCR_CONFIG['patterns'], ignore_directories=True)
+    observer = PollingObserver() if OCR_CONFIG['use_polling'] else Observer()
     observer.schedule(handler, OCR_CONFIG['input_directory'], recursive=False)
     observer.start()
-    logging.info('[watcher] Watching for new files...')
+    logger.info('[watcher] Watching for new files...')
+
+    enqueue_existing_files(file_queue)
+
     try:
-        while True:
+        # If the watcher or the worker thread ever dies, exit with an error so
+        # Docker (restart: always) restarts the container instead of leaving a
+        # running container that no longer processes anything.
+        while observer.is_alive() and file_queue.thread.is_alive():
             time.sleep(1)
     except KeyboardInterrupt:
         observer.stop()
-    observer.join()
+        observer.join()
+        return
+
+    logger.critical('[watcher] Watcher or worker thread stopped unexpectedly, exiting')
+    sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

@@ -15,10 +15,15 @@ You just need to run the build commands below with "sudo" or use "Project" in Co
 
 ## What does it do?
 
-1. Search for new files in "input".
-2. app.py perform OCR on this file, rotate PDF pages if necessary
-3. Autocorrect this text string and rename the PDF with
-4. Moves file to processed
+1. Search for new files in "input" (files already there at startup are processed too).
+2. Wait until the file is fully copied (size stable and readable).
+3. app.py perform OCR on this file, rotate PDF pages if necessary
+4. Autocorrect this text string and rename the PDF with it
+5. Moves file to processed
+
+Files that cannot be processed (encrypted, corrupt, OCR or rename failure) are moved to
+`processed/error` instead of being lost. If the watcher ever stops working, the program
+exits so that Docker (`restart: always`) restarts it.
 
 ## How to run it ?
 ### Build docker container
@@ -37,19 +42,21 @@ log
 (add sudo before command for synology)
 
 ```
-docker-compose build
-docker-compose up -d
+docker compose up -d --build
 ```
 
 **Or you can use `make` and the `Makefile` to build and run the containers.
 Just run `make` to display the available commands. The `Makefile` detects if
 `podman-compose` is installed and will try to use it. Otherwise it will fallback
-to `docker-comspose`.**
+to `docker compose`.**
 
 ## Configuration
 
-`ocr.error_directory` (default `error`) is where files are moved when OCR or renaming fails, so
-you can point it anywhere without touching the code.
+`ocr.error_directory` (default `processed/error`) is where files are moved when OCR or renaming fails.
+Keep it on a mounted volume, otherwise its content is lost when the container is recreated.
+
+`ocr.file_ready_timeout_seconds` (default 300) is how long a new file may take to be fully copied
+before it is considered broken and moved to the error folder.
 
 Everything about how a file is matched and renamed lives in `config.yml`, under `rename:`:
 
