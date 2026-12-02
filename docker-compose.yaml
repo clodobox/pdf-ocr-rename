@@ -6,9 +6,11 @@ services:
     restart: always
     environment:
       - TZ=Europe/Zurich
-    # Aucun droit Linux particulier n'est nécessaire (le programme tourne en 1032:100)
+    # Aucun droit Linux particulier ni élévation de privilèges (le programme tourne en 1032:100)
     cap_drop:
       - ALL
+    security_opt:
+      - no-new-privileges:true
     # Needed for matching user permission with host machine
     # You can use "id" command on linux terminal
     # "userID:groupeID"
@@ -36,9 +38,11 @@ services:
     restart: always
     environment:
       - TZ=Europe/Zurich
-    # Aucun droit Linux particulier n'est nécessaire (le programme tourne en 1032:100)
+    # Aucun droit Linux particulier ni élévation de privilèges (le programme tourne en 1032:100)
     cap_drop:
       - ALL
+    security_opt:
+      - no-new-privileges:true
     # Needed for matching user permission with host machine
     # You can use "id" command on linux terminal
     # "userID:groupeID"
